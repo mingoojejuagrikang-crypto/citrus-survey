@@ -1,0 +1,824 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
+  <meta name="theme-color" content="#0c1222"/>
+  <meta name="apple-mobile-web-app-capable" content="yes"/>
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+  <meta name="apple-mobile-web-app-title" content="감귤조사"/>
+  <title>감귤 생육조사</title>
+  <link rel="manifest" href="manifest.json"/>
+  <link rel="apple-touch-icon" href="icon-192.png"/>
+  <style>
+    html, body { margin:0; padding:0; background:#0c1222; height:100%; }
+    #root { height:100%; }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback, useMemo } = React;
+
+// ═══════════════════════════════════════════════════════════════
+// 상수 & 설정
+// ═══════════════════════════════════════════════════════════════
+const FIELD_ALIASES = {
+  횡경:"횡경",회경:"횡경",횡겨:"횡경",횡견:"횡경",
+  종경:"종경",종겨:"종경",종견:"종경",
+  엽장:"엽장",엽짱:"엽장",엽자:"엽장",입장:"엽장",
+  엽폭:"엽폭",엽포:"엽폭",입폭:"엽폭",
+  과중:"과중",과주:"과중",과쥬:"과중",
+  과피중:"과피중",과피두께:"과피두께",
+  당도:"당도",당독:"당도",당두:"당도",
+  적정:"적정",산함량:"산함량",산함:"산함량",
+  당산도:"당산도",당산:"당산도",
+  착색:"착색",착새:"착색",착섹:"착색",
+  비파괴:"비파괴",비파:"비파괴",
+};
+
+const SAMPLE_KEYS = [
+  ["조사나무","treeNo"],["나무","treeNo"],
+  ["조사과실","fruitNo"],["과실","fruitNo"],
+  ["농가명","farmName"],["농가","farmName"],
+  ["처리구","treatment"],["처리","treatment"],
+  ["라벨","label"],
+];
+
+const BIDAE_FIELDS = ["횡경","종경"];
+const QUALITY_FIELDS = ["횡경","종경","과중","과피중","과피두께","당도","적정","산함량","당산도","착색","비파괴"];
+const SURVEY_TYPES = ["비대조사","품질조사","추가조사"];
+
+// ═══════════════════════════════════════════════════════════════
+// 유틸리티
+// ═══════════════════════════════════════════════════════════════
+const todayStr = () => { const d=new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`; };
+const makeKey = (ctx) => `${todayStr()}_${ctx.farmName}_${ctx.label}_${ctx.treatment}_${ctx.treeNo}_${ctx.fruitNo}`;
+const prevLookupKey = (ctx) => `${ctx.farmName}_${ctx.label}_${ctx.treatment}_${ctx.treeNo}_${ctx.fruitNo}`;
+
+// ═══════════════════════════════════════════════════════════════
+// 음성 파싱
+// ═══════════════════════════════════════════════════════════════
+function parseVoice(raw) {
+  const t = raw.trim().replace(/\s+/g," ").replace(/[.,。、]/g,"");
+  if (/^(수정|정정)$/i.test(t)) return { type:"correction" };
+
+  for (const [kw, field] of SAMPLE_KEYS) {
+    const m = t.match(new RegExp(`^${kw}\\s+(.+)$`,"i"));
+    if (m) {
+      const v = m[1].trim();
+      if (["treeNo","fruitNo"].includes(field)) {
+        const n = parseInt(v);
+        return isNaN(n) ? {type:"unknown",raw} : {type:"sample_change",field,value:n};
+      }
+      return {type:"sample_change",field,value:v};
+    }
+  }
+
+  if (/^비고[\s:]/.test(t)) return {type:"memo",value:t.replace(/^비고[\s:]*/,"")};
+
+  for (const [alias, canonical] of Object.entries(FIELD_ALIASES)) {
+    const m = t.match(new RegExp(`^${alias}\\s+([\\d.]+)$`,"i"));
+    if (m) { const v=parseFloat(m[1]); if(!isNaN(v)) return {type:"measurement",field:canonical,value:v}; }
+  }
+
+  const gm = t.match(/^([가-힣a-zA-Z]+\d*)\s+([\d.]+)$/);
+  if (gm) { const v=parseFloat(gm[2]); if(!isNaN(v)) return {type:"measurement",field:gm[1],value:v}; }
+
+  return {type:"unknown",raw};
+}
+
+// ═══════════════════════════════════════════════════════════════
+// TTS
+// ═══════════════════════════════════════════════════════════════
+function speak(text) {
+  if (!("speechSynthesis" in window)) return;
+  window.speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = "ko-KR"; u.rate = 1.4;
+  window.speechSynthesis.speak(u);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// IndexedDB (오프라인 저장)
+// ═══════════════════════════════════════════════════════════════
+const DB_NAME = "CitrusSurveyV2";
+const STORE_SAMPLES = "samples";
+const STORE_SESSIONS = "sessions";
+
+function openDB() {
+  return new Promise((res, rej) => {
+    const req = indexedDB.open(DB_NAME, 2);
+    req.onupgradeneeded = (e) => {
+      const db = e.target.result;
+      if (!db.objectStoreNames.contains(STORE_SAMPLES)) {
+        const s = db.createObjectStore(STORE_SAMPLES, { keyPath:"key" });
+        s.createIndex("farmName","farmName",{unique:false});
+        s.createIndex("date","date",{unique:false});
+      }
+      if (!db.objectStoreNames.contains(STORE_SESSIONS)) {
+        db.createObjectStore(STORE_SESSIONS, { keyPath:"id", autoIncrement:true });
+      }
+    };
+    req.onsuccess = () => res(req.result);
+    req.onerror = () => rej(req.error);
+  });
+}
+
+async function dbPut(storeName, data) {
+  const db = await openDB();
+  return new Promise((res, rej) => {
+    const tx = db.transaction(storeName,"readwrite");
+    tx.objectStore(storeName).put(data);
+    tx.oncomplete = () => res();
+    tx.onerror = () => rej(tx.error);
+  });
+}
+
+async function dbGetAll(storeName) {
+  const db = await openDB();
+  return new Promise((res, rej) => {
+    const tx = db.transaction(storeName,"readonly");
+    const req = tx.objectStore(storeName).getAll();
+    req.onsuccess = () => res(req.result);
+    req.onerror = () => rej(req.error);
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 공통 서브 컴포넌트
+// ═══════════════════════════════════════════════════════════════
+function Field({ label, children }) {
+  return (
+    <div>
+      <div style={{fontSize:10,color:"#64748b",marginBottom:3,fontWeight:600}}>{label}</div>
+      {children}
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 수동 입력 컴포넌트
+// ═══════════════════════════════════════════════════════════════
+function ManualInput({ fields, onSubmit }) {
+  const [field, setField] = useState(fields[0]||"횡경");
+  const [val, setVal] = useState("");
+  const inputRef = useRef(null);
+
+  const submit = () => {
+    if (!val.trim()) return;
+    onSubmit(field, val.trim());
+    setVal("");
+    inputRef.current?.focus();
+  };
+
+  return (
+    <div style={{display:"flex",gap:6}}>
+      <select value={field} onChange={e=>setField(e.target.value)} style={{...S.select,flex:"0 0 85px",fontSize:14,fontWeight:700}}>
+        {fields.map(f=><option key={f} value={f}>{f}</option>)}
+      </select>
+      <input
+        ref={inputRef}
+        type={field==="비고"?"text":"number"}
+        inputMode={field==="비고"?"text":"decimal"}
+        step="0.1"
+        value={val}
+        onChange={e=>setVal(e.target.value)}
+        onKeyDown={e=>e.key==="Enter"&&submit()}
+        placeholder="값 입력"
+        style={{...S.input,flex:1,fontSize:16,fontWeight:700}}
+      />
+      <button onClick={submit} style={{
+        padding:"0 18px",borderRadius:8,border:"none",cursor:"pointer",
+        background:"#2563eb",color:"#fff",fontWeight:700,fontSize:14,
+      }}>입력</button>
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 전체 기록 테이블 컴포넌트
+// ═══════════════════════════════════════════════════════════════
+function DataTable({ samples, ctx, onExport }) {
+  const [filter, setFilter] = useState("today");
+
+  const allSamples = Object.values(samples);
+  const filtered = useMemo(() => {
+    let list = allSamples;
+    if (filter==="today") list = list.filter(s=>s.date===todayStr());
+    else if (filter==="farm") list = list.filter(s=>s.farmName===ctx.farmName);
+    return list.sort((a,b) => {
+      const d = a.date.localeCompare(b.date);
+      if (d!==0) return d;
+      const t = (a.treeNo||0)-(b.treeNo||0);
+      if (t!==0) return t;
+      return (a.fruitNo||0)-(b.fruitNo||0);
+    });
+  }, [allSamples, filter, ctx.farmName]);
+
+  const allFields = useMemo(() => {
+    const s = new Set();
+    filtered.forEach(r => Object.keys(r.measurements||{}).forEach(k=>s.add(k)));
+    return [...s];
+  }, [filtered]);
+
+  return (
+    <div>
+      <div style={{display:"flex",gap:4,marginBottom:8}}>
+        {[{k:"today",l:`오늘 (${allSamples.filter(s=>s.date===todayStr()).length})`},
+          {k:"farm",l:`${ctx.farmName} (${allSamples.filter(s=>s.farmName===ctx.farmName).length})`},
+          {k:"all",l:`전체 (${allSamples.length})`}
+        ].map(({k,l})=>(
+          <button key={k} onClick={()=>setFilter(k)} style={{
+            ...S.chipBtn,flex:1,fontSize:11,
+            background:filter===k?"#1e293b":"transparent",color:filter===k?"#38bdf8":"#64748b",
+            border:filter===k?"1px solid #334155":"1px solid transparent",
+          }}>{l}</button>
+        ))}
+      </div>
+
+      {filtered.length===0
+        ? <div style={{textAlign:"center",padding:30,color:"#334155",fontSize:14}}>데이터가 없습니다</div>
+        : <div style={{overflowX:"auto",borderRadius:8,border:"1px solid #1e293b"}}>
+            <table style={{width:"100%",borderCollapse:"collapse",fontSize:11,minWidth:allFields.length*55+300}}>
+              <thead>
+                <tr style={{background:"#111827"}}>
+                  {["일자","농가","라벨","처리","나무","과실",...allFields,"비고"].map(h=>(
+                    <th key={h} style={{...S.th,fontSize:10,padding:"5px 4px"}}>{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {filtered.map((s,i)=>(
+                  <tr key={s.key} style={{background:i%2===0?"#0c1222":"#0f172a"}}>
+                    <td style={S.tds}>{s.date}</td>
+                    <td style={S.tds}>{s.farmName}</td>
+                    <td style={S.tds}>{s.label}</td>
+                    <td style={S.tds}>{s.treatment}</td>
+                    <td style={S.tds}>{s.treeNo}</td>
+                    <td style={S.tds}>{s.fruitNo}</td>
+                    {allFields.map(f=>(
+                      <td key={f} style={{...S.tds,color:s.measurements?.[f]!=null?"#e2e8f0":"#334155"}}>
+                        {s.measurements?.[f]!=null?s.measurements[f]:"-"}
+                      </td>
+                    ))}
+                    <td style={{...S.tds,maxWidth:80,overflow:"hidden",textOverflow:"ellipsis"}}>{s.memo||""}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+      }
+
+      <button onClick={onExport} style={{
+        width:"100%",marginTop:10,padding:12,borderRadius:8,border:"1px solid #334155",
+        background:"#1e293b",color:"#38bdf8",fontSize:14,fontWeight:700,cursor:"pointer",
+      }}>📥 전체 CSV 다운로드</button>
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 스타일
+// ═══════════════════════════════════════════════════════════════
+const S = {
+  root: {
+    maxWidth:520, margin:"0 auto", minHeight:"100vh",
+    background:"#0c1222", color:"#e2e8f0",
+    fontFamily:"'Noto Sans KR',sans-serif",
+    display:"flex", flexDirection:"column",
+    WebkitFontSmoothing:"antialiased",
+  },
+  header: {
+    padding:"12px 16px", display:"flex", justifyContent:"space-between", alignItems:"center",
+    borderBottom:"1px solid #1e293b", background:"#0f172a",
+    position:"sticky", top:0, zIndex:10,
+  },
+  iconBtn: {
+    width:32, height:32, borderRadius:8, border:"none",
+    fontSize:16, cursor:"pointer", color:"#94a3b8",
+    display:"flex", alignItems:"center", justifyContent:"center",
+  },
+  input: {
+    width:"100%", padding:"7px 10px", fontSize:13, fontWeight:600,
+    borderRadius:6, border:"1px solid #334155", background:"#1e293b",
+    color:"#f8fafc",
+  },
+  select: {
+    width:"100%", padding:"7px 8px", fontSize:12, fontWeight:600,
+    borderRadius:6, border:"1px solid #334155", background:"#1e293b",
+    color:"#f8fafc", appearance:"auto",
+  },
+  chipBtn: {
+    padding:"6px 10px", borderRadius:6, border:"1px solid #334155",
+    background:"#1e293b", color:"#94a3b8", fontSize:12, fontWeight:700,
+    cursor:"pointer",
+  },
+  smallBtn: {
+    width:28, height:28, borderRadius:6, border:"1px solid #334155",
+    background:"#1e293b", color:"#94a3b8", fontSize:16, fontWeight:700,
+    cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center",
+  },
+  th: {
+    padding:"6px 6px", textAlign:"center", fontSize:11, fontWeight:700,
+    color:"#64748b", borderBottom:"1px solid #1e293b", whiteSpace:"nowrap",
+  },
+  td: {
+    padding:"6px 6px", textAlign:"center", fontSize:12, whiteSpace:"nowrap",
+    borderBottom:"1px solid #111827",
+  },
+  tds: {
+    padding:"4px 4px", textAlign:"center", fontSize:11, whiteSpace:"nowrap",
+    color:"#cbd5e1",
+  },
+};
+
+// ═══════════════════════════════════════════════════════════════
+// 메인 앱
+// ═══════════════════════════════════════════════════════════════
+function App() {
+  const [ctx, setCtx] = useState({
+    surveyType:"비대조사", farmName:"이원창", label:"A", treatment:"시험",
+    treeNo:1, fruitNo:1,
+  });
+
+  const [samples, setSamples] = useState({});
+  const [logs, setLogs] = useState([]);
+  const [listening, setListening] = useState(false);
+  const [correctionMode, setCorrectionMode] = useState(false);
+  const [tab, setTab] = useState("voice");
+  const [loaded, setLoaded] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+
+  const recognitionRef = useRef(null);
+  const correctionRef = useRef(false);
+  const ctxRef = useRef(ctx);
+  const samplesRef = useRef(samples);
+
+  useEffect(() => { ctxRef.current = ctx; }, [ctx]);
+  useEffect(() => { samplesRef.current = samples; }, [samples]);
+
+  const currentKey = makeKey(ctx);
+  const currentSample = samples[currentKey] || null;
+  const currentMeasurements = currentSample?.measurements || {};
+
+  const previousData = useMemo(() => {
+    const lookupKey = prevLookupKey(ctx);
+    const today = todayStr();
+    let best = null;
+    Object.values(samples).forEach(s => {
+      const sLookup = `${s.farmName}_${s.label}_${s.treatment}_${s.treeNo}_${s.fruitNo}`;
+      if (sLookup === lookupKey && s.date < today) {
+        if (!best || s.date > best.date) best = s;
+      }
+    });
+    return best;
+  }, [ctx.farmName, ctx.label, ctx.treatment, ctx.treeNo, ctx.fruitNo, samples]);
+
+  const defaultFields = ctx.surveyType === "비대조사" ? BIDAE_FIELDS : QUALITY_FIELDS;
+  const activeFields = useMemo(() => {
+    const set = new Set(defaultFields);
+    Object.keys(currentMeasurements).forEach(k => set.add(k));
+    if (previousData) Object.keys(previousData.measurements||{}).forEach(k => set.add(k));
+    return [...set];
+  }, [defaultFields, currentMeasurements, previousData]);
+
+  const addLog = useCallback((text, ok=true, warn=false) => {
+    setLogs(prev => [...prev.slice(-40), { text, ok, warn, ts:Date.now() }]);
+  }, []);
+
+  useEffect(() => {
+    dbGetAll(STORE_SAMPLES).then(all => {
+      const map = {};
+      all.forEach(s => { map[s.key] = s; });
+      setSamples(map);
+      setLoaded(true);
+    }).catch(() => setLoaded(true));
+  }, []);
+
+  const saveSample = useCallback((key, data) => {
+    setSamples(prev => {
+      const next = { ...prev, [key]: data };
+      samplesRef.current = next;
+      dbPut(STORE_SAMPLES, data).catch(()=>{});
+      return next;
+    });
+  }, []);
+
+  const doMeasurement = useCallback((field, value, method="voice", rawText="") => {
+    const c = ctxRef.current;
+    const key = makeKey(c);
+    const existing = samplesRef.current[key] || {
+      key, date:todayStr(), farmName:c.farmName, label:c.label,
+      treatment:c.treatment, treeNo:c.treeNo, fruitNo:c.fruitNo,
+      surveyType:c.surveyType, measurements:{}, memo:"", updatedAt:Date.now(),
+    };
+
+    if (field === "memo") {
+      saveSample(key, { ...existing, memo: String(value), updatedAt:Date.now() });
+      addLog(`비고: ${value}`, true);
+      speak("비고 저장");
+      return;
+    }
+
+    const hasExisting = existing.measurements[field] != null;
+
+    if (hasExisting && !correctionRef.current && method === "voice") {
+      addLog(`⚠ ${field}에 기존값 ${existing.measurements[field]}. "수정" 후 재입력`, false, true);
+      speak("수정 필요");
+      return;
+    }
+
+    const updated = {
+      ...existing,
+      measurements: { ...existing.measurements, [field]: value },
+      updatedAt: Date.now(),
+    };
+    saveSample(key, updated);
+
+    if (correctionRef.current) {
+      correctionRef.current = false;
+      setCorrectionMode(false);
+      addLog(`수정: ${field}:${value}`, true);
+      speak(`수정 ${field} ${value}`);
+    } else {
+      addLog(`${field}:${value}`, true);
+      speak(`${field} ${value}`);
+    }
+  }, [saveSample, addLog]);
+
+  const handleVoiceResult = useCallback((text) => {
+    const parsed = parseVoice(text);
+    switch (parsed.type) {
+      case "correction":
+        correctionRef.current = true;
+        setCorrectionMode(true);
+        addLog("수정 모드 ON", true, true);
+        speak("수정");
+        break;
+      case "sample_change":
+        setCtx(prev => {
+          const next = { ...prev, [parsed.field]: parsed.value };
+          ctxRef.current = next;
+          return next;
+        });
+        correctionRef.current = false;
+        setCorrectionMode(false);
+        const lbl = parsed.field==="treeNo"?"나무":parsed.field==="fruitNo"?"과실":parsed.field==="farmName"?"농가":parsed.field;
+        addLog(`${lbl}: ${parsed.value}`, true);
+        speak(`${lbl} ${parsed.value}`);
+        break;
+      case "measurement":
+        doMeasurement(parsed.field, parsed.value, "voice", text);
+        break;
+      case "memo":
+        doMeasurement("memo", parsed.value, "voice", text);
+        break;
+      case "unknown":
+        addLog(`인식불가: "${text}"`, false);
+        speak("인식 불가");
+        break;
+    }
+  }, [doMeasurement, addLog]);
+
+  const toggleListening = useCallback(() => {
+    if (listening) {
+      recognitionRef.current?.stop();
+      recognitionRef.current = null;
+      setListening(false);
+      addLog("음성 인식 중지");
+      return;
+    }
+
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { addLog("이 브라우저에서 음성인식 미지원", false); return; }
+
+    const rec = new SR();
+    rec.lang = "ko-KR";
+    rec.continuous = true;
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+
+    rec.onresult = (e) => {
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        if (e.results[i].isFinal) handleVoiceResult(e.results[i][0].transcript);
+      }
+    };
+    rec.onend = () => {
+      if (recognitionRef.current) {
+        try { rec.start(); } catch(e) {}
+      }
+    };
+    rec.onerror = (e) => {
+      if (e.error !== "no-speech" && e.error !== "aborted") {
+        addLog(`음성 오류: ${e.error}`, false);
+      }
+    };
+
+    recognitionRef.current = rec;
+    rec.start();
+    setListening(true);
+    addLog("음성 인식 시작 (연속 모드)");
+  }, [listening, handleVoiceResult, addLog]);
+
+  useEffect(() => {
+    return () => { if(recognitionRef.current) { recognitionRef.current.stop(); recognitionRef.current=null; } };
+  }, []);
+
+  const exportCSV = useCallback(() => {
+    const all = Object.values(samplesRef.current);
+    if (all.length === 0) { addLog("내보낼 데이터 없음", false); return; }
+
+    const allFields = new Set();
+    all.forEach(s => Object.keys(s.measurements||{}).forEach(k => allFields.add(k)));
+    const fields = [...allFields];
+
+    const header = ["조사일자","농가명","라벨","처리구","조사나무","조사과실",...fields,"비고"];
+    const rows = all
+      .sort((a,b) => (a.date+a.farmName+a.treeNo+a.fruitNo).localeCompare(b.date+b.farmName+b.treeNo+b.fruitNo))
+      .map(s => [
+        s.date, s.farmName, s.label, s.treatment, s.treeNo, s.fruitNo,
+        ...fields.map(f => s.measurements?.[f] ?? ""),
+        s.memo || "",
+      ]);
+
+    const csv = "\uFEFF" + [header,...rows].map(r => r.join(",")).join("\n");
+    const blob = new Blob([csv], { type:"text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `감귤생육조사_${todayStr()}.csv`; a.click();
+    URL.revokeObjectURL(url);
+    addLog("CSV 다운로드 완료");
+  }, [addLog]);
+
+  const clearAllData = useCallback(() => {
+    if (confirm("모든 데이터를 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다.")) {
+      setSamples({});
+      indexedDB.deleteDatabase(DB_NAME);
+      addLog("전체 데이터 초기화됨", true, true);
+    }
+  }, [addLog]);
+
+  if (!loaded) return <div style={{background:"#0c1222",color:"#94a3b8",height:"100vh",display:"flex",alignItems:"center",justifyContent:"center",fontFamily:"sans-serif"}}>데이터 로드 중...</div>;
+
+  const sampleCount = Object.keys(samples).length;
+  const todaySamples = Object.values(samples).filter(s => s.date === todayStr());
+
+  return (
+    <div style={S.root}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;600;700;900&display=swap');
+        * { box-sizing:border-box; margin:0; padding:0; }
+        body { margin:0; background:#0c1222; overscroll-behavior:none; }
+        ::-webkit-scrollbar { width:4px; height:4px; }
+        ::-webkit-scrollbar-thumb { background:#334155; border-radius:4px; }
+        @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.35} }
+        @keyframes slideUp { from{transform:translateY(8px);opacity:0} to{transform:translateY(0);opacity:1} }
+        input,select,button { font-family:'Noto Sans KR',sans-serif; }
+        input:focus,select:focus { outline:2px solid #2563eb; outline-offset:-2px; }
+      `}</style>
+
+      {/* ═══ 헤더 ═══ */}
+      <div style={S.header}>
+        <div style={{display:"flex",alignItems:"center",gap:10}}>
+          <span style={{fontSize:22}}>🍊</span>
+          <div>
+            <div style={{fontSize:17,fontWeight:900,color:"#f1f5f9",letterSpacing:-.5}}>감귤 생육조사</div>
+            <div style={{fontSize:11,color:"#64748b"}}>{todayStr()} · {ctx.surveyType}</div>
+          </div>
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:8}}>
+          <div style={{display:"flex",alignItems:"center",gap:5}}>
+            <div style={{width:8,height:8,borderRadius:"50%",background:listening?"#22c55e":"#475569",boxShadow:listening?"0 0 8px #22c55e":"none",animation:listening?"pulse 1.2s infinite":"none"}}/>
+            <span style={{fontSize:12,color:listening?"#22c55e":"#64748b",fontWeight:600}}>{listening?"인식중":"대기"}</span>
+          </div>
+          {correctionMode && <span style={{fontSize:10,background:"#f59e0b",color:"#000",padding:"1px 7px",borderRadius:3,fontWeight:700}}>수정</span>}
+          <button onClick={()=>setShowSettings(!showSettings)} style={{...S.iconBtn,background:showSettings?"#334155":"transparent"}}>⚙</button>
+        </div>
+      </div>
+
+      {/* ═══ 설정 패널 ═══ */}
+      {showSettings && (
+        <div style={{padding:"12px 16px",background:"#111827",borderBottom:"1px solid #1e293b",animation:"slideUp .2s"}}>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:8,marginBottom:10}}>
+            <Field label="조사유형">
+              <select value={ctx.surveyType} onChange={e=>setCtx(p=>({...p,surveyType:e.target.value}))} style={S.select}>
+                {SURVEY_TYPES.map(t=><option key={t} value={t}>{t}</option>)}
+              </select>
+            </Field>
+            <Field label="농가명">
+              <input value={ctx.farmName} onChange={e=>setCtx(p=>({...p,farmName:e.target.value}))} style={S.input}/>
+            </Field>
+            <Field label="라벨">
+              <div style={{display:"flex",gap:4}}>
+                {["A","B","C"].map(l=>(
+                  <button key={l} onClick={()=>setCtx(p=>({...p,label:l}))}
+                    style={{...S.chipBtn,background:ctx.label===l?"#2563eb":"#1e293b",color:ctx.label===l?"#fff":"#94a3b8"}}>{l}</button>
+                ))}
+              </div>
+            </Field>
+          </div>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+            <Field label="처리구">
+              <div style={{display:"flex",gap:4}}>
+                {["시험","관행"].map(t=>(
+                  <button key={t} onClick={()=>setCtx(p=>({...p,treatment:t}))}
+                    style={{...S.chipBtn,flex:1,background:ctx.treatment===t?"#2563eb":"#1e293b",color:ctx.treatment===t?"#fff":"#94a3b8"}}>{t}</button>
+                ))}
+              </div>
+            </Field>
+            <div style={{display:"flex",gap:8,alignItems:"flex-end"}}>
+              <button onClick={exportCSV} style={{...S.chipBtn,flex:1,background:"#065f46",color:"#6ee7b7",border:"1px solid #047857"}}>📥 CSV 저장</button>
+              <button onClick={clearAllData} style={{...S.chipBtn,background:"#7f1d1d",color:"#fca5a5",border:"1px solid #991b1b"}}>🗑</button>
+            </div>
+          </div>
+          <div style={{fontSize:11,color:"#475569",marginTop:8}}>
+            전체 {sampleCount}건 · 오늘 {todaySamples.length}건 · 오프라인 저장(IndexedDB)
+          </div>
+        </div>
+      )}
+
+      {/* ═══ 샘플 선택 바 ═══ */}
+      <div style={{padding:"10px 16px",display:"flex",gap:10,alignItems:"center",borderBottom:"1px solid #1e293b",background:"#0f172a"}}>
+        <div style={{display:"flex",alignItems:"center",gap:4}}>
+          <span style={{fontSize:11,color:"#64748b"}}>🌳</span>
+          <button onClick={()=>setCtx(p=>({...p,treeNo:Math.max(1,p.treeNo-1)}))} style={S.smallBtn}>−</button>
+          <span style={{fontSize:18,fontWeight:900,color:"#f8fafc",minWidth:24,textAlign:"center"}}>{ctx.treeNo}</span>
+          <button onClick={()=>setCtx(p=>({...p,treeNo:p.treeNo+1}))} style={S.smallBtn}>+</button>
+        </div>
+        <div style={{width:1,height:24,background:"#334155"}}/>
+        <div style={{display:"flex",alignItems:"center",gap:4}}>
+          <span style={{fontSize:11,color:"#64748b"}}>🍊</span>
+          <button onClick={()=>setCtx(p=>({...p,fruitNo:Math.max(1,p.fruitNo-1)}))} style={S.smallBtn}>−</button>
+          <span style={{fontSize:18,fontWeight:900,color:"#f8fafc",minWidth:24,textAlign:"center"}}>{ctx.fruitNo}</span>
+          <button onClick={()=>setCtx(p=>({...p,fruitNo:p.fruitNo+1}))} style={S.smallBtn}>+</button>
+        </div>
+        <div style={{flex:1}}/>
+        <div style={{fontSize:11,color:"#475569"}}>
+          {ctx.farmName} · {ctx.label} · {ctx.treatment}
+        </div>
+      </div>
+
+      {/* ═══ 비교 테이블 ═══ */}
+      <div style={{padding:"8px 16px 4px",overflowX:"auto"}}>
+        <div style={{fontSize:11,color:"#64748b",marginBottom:4}}>
+          나무 {ctx.treeNo} / 과실 {ctx.fruitNo} {previousData ? "— 이전 조사와 비교" : "— 새 샘플"}
+        </div>
+        <div style={{overflowX:"auto",borderRadius:8,border:"1px solid #1e293b"}}>
+          <table style={{width:"100%",borderCollapse:"collapse",fontSize:12,minWidth:activeFields.length*62+80}}>
+            <thead>
+              <tr style={{background:"#111827"}}>
+                <th style={S.th}>조사일자</th>
+                {activeFields.map(f=><th key={f} style={S.th}>{f}</th>)}
+                <th style={S.th}>비고</th>
+              </tr>
+            </thead>
+            <tbody>
+              {previousData && (
+                <tr style={{background:"#0f172a"}}>
+                  <td style={{...S.td,color:"#64748b",fontWeight:600}}>{previousData.date}</td>
+                  {activeFields.map(f=>(
+                    <td key={f} style={{...S.td,color:"#94a3b8"}}>{previousData.measurements?.[f]??"-"}</td>
+                  ))}
+                  <td style={{...S.td,color:"#64748b"}}>{previousData.memo||""}</td>
+                </tr>
+              )}
+              <tr style={{background:"#0c1222"}}>
+                <td style={{...S.td,color:"#38bdf8",fontWeight:700}}>{todayStr()}</td>
+                {activeFields.map(f=>{
+                  const cur = currentMeasurements[f];
+                  const prev = previousData?.measurements?.[f];
+                  let color = "#e2e8f0";
+                  if (cur!=null && prev!=null && typeof cur==="number" && typeof prev==="number" && prev!==0) {
+                    const diff = Math.abs(cur-prev)/Math.abs(prev);
+                    if (diff>.3) color="#ef4444";
+                    else if (diff>.15) color="#f59e0b";
+                  }
+                  return <td key={f} style={{...S.td,color,fontWeight:700}}>{cur!=null?cur:"-"}</td>;
+                })}
+                <td style={{...S.td,color:"#94a3b8"}}>{currentSample?.memo||""}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* ═══ 탭 네비게이션 ═══ */}
+      <div style={{display:"flex",margin:"8px 16px 0",borderRadius:8,overflow:"hidden",border:"1px solid #1e293b"}}>
+        {[{k:"voice",l:"🎤 음성"},{k:"manual",l:"✏ 수동"},{k:"data",l:"📋 기록"}].map(({k,l})=>(
+          <button key={k} onClick={()=>setTab(k)} style={{
+            flex:1,padding:"9px 0",fontSize:13,fontWeight:700,border:"none",cursor:"pointer",
+            background:tab===k?"#1e293b":"transparent",color:tab===k?"#38bdf8":"#64748b",
+          }}>{l}</button>
+        ))}
+      </div>
+
+      {/* ═══ 탭 콘텐츠 ═══ */}
+      <div style={{flex:1,overflow:"auto",padding:"8px 16px 80px"}}>
+
+        {/* 음성 탭 */}
+        {tab==="voice" && <>
+          <button onClick={toggleListening} style={{
+            width:"100%",padding:16,fontSize:17,fontWeight:900,borderRadius:12,border:"none",cursor:"pointer",
+            color:"#fff",marginBottom:8,transition:"all .2s",
+            background:listening?"linear-gradient(135deg,#b91c1c,#ef4444)":"linear-gradient(135deg,#1d4ed8,#3b82f6)",
+            boxShadow:listening?"0 4px 20px rgba(239,68,68,.25)":"0 4px 20px rgba(59,130,246,.25)",
+          }}>
+            {listening?"■ 음성 인식 중지":"● 음성 인식 시작"}
+          </button>
+          <div style={{fontSize:11,color:"#475569",marginBottom:6,lineHeight:1.6}}>
+            💡 음성 명령: "횡경 22.5" · "나무 3" · "과실 2" · "수정" → "횡경 22.1" · "비고 상태양호"
+          </div>
+          <div style={{background:"#0f172a",borderRadius:8,padding:"8px 10px",maxHeight:180,overflowY:"auto",border:"1px solid #1e293b"}}>
+            {logs.length===0 && <div style={{color:"#334155",fontSize:13}}>음성 입력 대기 중...</div>}
+            {logs.slice(-15).map((l,i)=>(
+              <div key={i} style={{color:l.ok?"#4ade80":l.warn?"#f59e0b":"#ef4444",fontSize:13,lineHeight:1.6,animation:"slideUp .15s"}}>
+                {l.ok?"✓":l.warn?"⚠":"✗"} {l.text}
+              </div>
+            ))}
+          </div>
+
+          {Object.keys(currentMeasurements).length > 0 && (
+            <div style={{marginTop:10}}>
+              <div style={{fontSize:11,color:"#64748b",marginBottom:4}}>현재 샘플 측정값</div>
+              <div style={{display:"flex",flexWrap:"wrap",gap:4}}>
+                {Object.entries(currentMeasurements).map(([k,v])=>(
+                  <span key={k} style={{
+                    fontSize:12,padding:"3px 8px",borderRadius:6,background:"#1e293b",
+                    color:"#38bdf8",fontWeight:600,border:"1px solid #334155",
+                  }}>{k}:{v}</span>
+                ))}
+              </div>
+            </div>
+          )}
+        </>}
+
+        {/* 수동 탭 */}
+        {tab==="manual" && <>
+          <div style={{fontSize:12,color:"#94a3b8",marginBottom:10}}>
+            나무 {ctx.treeNo} / 과실 {ctx.fruitNo}에 직접 값을 입력합니다. 수동 입력은 기존값을 바로 덮어씁니다.
+          </div>
+          <ManualInput fields={[...activeFields,"비고"]} onSubmit={(f,v)=>{
+            if (f==="비고") doMeasurement("memo",v,"manual");
+            else { correctionRef.current=true; doMeasurement(f,parseFloat(v)||0,"manual"); }
+          }}/>
+          <div style={{marginTop:14}}>
+            <div style={{fontSize:11,color:"#64748b",marginBottom:6}}>현재 샘플</div>
+            {Object.keys(currentMeasurements).length===0 && !currentSample?.memo
+              ? <div style={{fontSize:13,color:"#334155"}}>입력된 값이 없습니다</div>
+              : <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:4}}>
+                  {Object.entries(currentMeasurements).map(([k,v])=>(
+                    <div key={k} style={{display:"flex",justifyContent:"space-between",padding:"7px 10px",background:"#1e293b",borderRadius:6,border:"1px solid #262f3d"}}>
+                      <span style={{fontSize:13,color:"#94a3b8"}}>{k}</span>
+                      <span style={{fontSize:13,fontWeight:700,color:"#38bdf8"}}>{v}</span>
+                    </div>
+                  ))}
+                  {currentSample?.memo && (
+                    <div style={{gridColumn:"span 2",display:"flex",justifyContent:"space-between",padding:"7px 10px",background:"#1e293b",borderRadius:6,border:"1px solid #262f3d"}}>
+                      <span style={{fontSize:13,color:"#94a3b8"}}>비고</span>
+                      <span style={{fontSize:13,color:"#e2e8f0"}}>{currentSample.memo}</span>
+                    </div>
+                  )}
+                </div>
+            }
+          </div>
+        </>}
+
+        {/* 기록 탭 */}
+        {tab==="data" && <DataTable samples={samples} ctx={ctx} onExport={exportCSV}/>}
+      </div>
+
+      {/* ═══ 하단 고정 바 ═══ */}
+      <div style={{
+        position:"fixed",bottom:0,left:0,right:0,padding:"8px 16px",
+        background:"linear-gradient(transparent,#0c1222 30%)",pointerEvents:"none",
+      }}>
+        <div style={{
+          background:"#111827",border:"1px solid #1e293b",borderRadius:10,padding:"6px 12px",
+          display:"flex",justifyContent:"space-between",fontSize:11,color:"#475569",pointerEvents:"auto",
+        }}>
+          <span>🔋 오프라인 저장 · {sampleCount}건</span>
+          <span>나무{ctx.treeNo} 과실{ctx.fruitNo}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 서비스 워커 등록 & 렌더링
+// ═══════════════════════════════════════════════════════════════
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+  });
+}
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<App />);
+</script>
+</body>
+</html>
