@@ -92,6 +92,37 @@ function parseVoice(raw) {
 }
 
 // ═══════════════════════════════════════════════════════════════
+// 발음 → canonical 정규화 (후보정 사전)
+// ═══════════════════════════════════════════════════════════════
+const CANONICAL_MAP = new Map([
+  // 측정 필드 발음 변형
+  ["횡겨","횡경"],["횡견","횡경"],["회경","횡경"],
+  ["종겨","종경"],["종견","종경"],
+  ["엽짱","엽장"],["엽자","엽장"],["입장","엽장"],
+  ["엽포","엽폭"],["입폭","엽폭"],
+  ["과주","과중"],["과쥬","과중"],
+  ["당독","당도"],["당두","당도"],
+  ["산함","산함량"],["산하","산함량"],
+  ["당산","당산도"],
+  ["착새","착색"],["착섹","착색"],
+  ["비파","비파괴"],
+  // 숫자 혼용
+  ["영","0"],["일","1"],["이","2"],["삼","3"],["사","4"],
+  ["오","5"],["육","6"],["칠","7"],["팔","8"],["구","9"],
+]);
+
+function normalizeTerm(text) {
+  let t = text;
+  // 1) exact match
+  if (CANONICAL_MAP.has(t)) return CANONICAL_MAP.get(t);
+  // 2) substring replacement
+  for (const [k, v] of CANONICAL_MAP) {
+    t = t.replace(new RegExp(k, "g"), v);
+  }
+  return t;
+}
+
+// ═══════════════════════════════════════════════════════════════
 // TTS
 // ═══════════════════════════════════════════════════════════════
 function speak(text) {
@@ -99,6 +130,15 @@ function speak(text) {
   window.speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
   u.lang = "ko-KR"; u.rate = 1.4;
+  window.speechSynthesis.speak(u);
+}
+
+// TTS warm-up: 첫 사용자 탭에서 autoplay policy 해소
+function warmUpTTS() {
+  if (!("speechSynthesis" in window)) return;
+  const u = new SpeechSynthesisUtterance("");
+  u.lang = "ko-KR";
+  u.volume = 0;
   window.speechSynthesis.speak(u);
 }
 
@@ -352,6 +392,7 @@ function App() {
   const [tab, setTab] = useState("voice");
   const [loaded, setLoaded] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [interimText, setInterimText] = useState(""); // 실시간 인식 중간 결과 (fast path)
 
   const recognitionRef = useRef(null);
   const correctionRef = useRef(false);
@@ -451,7 +492,7 @@ function App() {
   }, [saveSample, addLog]);
 
   const handleVoiceResult = useCallback((text) => {
-    const parsed = parseVoice(text);
+    const parsed = parseVoice(normalizeTerm(text));
     switch (parsed.type) {
       case "correction":
         correctionRef.current = true;
@@ -489,6 +530,7 @@ function App() {
       recognitionRef.current?.stop();
       recognitionRef.current = null;
       setListening(false);
+      setInterimText("");
       addLog("음성 인식 중지");
       return;
     }
@@ -496,25 +538,67 @@ function App() {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) { addLog("이 브라우저에서 음성인식 미지원", false); return; }
 
+    // TTS warm-up: autoplay policy 선제 해소 (첫 탭에서 실행)
+    warmUpTTS();
+
     const rec = new SR();
     rec.lang = "ko-KR";
     rec.continuous = true;
-    rec.interimResults = false;
-    rec.maxAlternatives = 1;
+    rec.interimResults = true;   // fast path: 중간 결과 실시간 표시
+    rec.maxAlternatives = 3;     // N-best: 더 나은 후보 선택 가능
+
+    // Chrome 139+: on-device 처리 (오프라인, 빠른 응답)
+    if ("processLocally" in rec) {
+      try { rec.processLocally = true; } catch(_) {}
+    }
+
+    // Chrome 142+: 감귤 생육 전문용어 contextual biasing
+    if ("phrases" in rec && window.SpeechRecognitionPhrase) {
+      try {
+        rec.phrases = [
+          new window.SpeechRecognitionPhrase("횡경", 9.0),
+          new window.SpeechRecognitionPhrase("종경", 9.0),
+          new window.SpeechRecognitionPhrase("엽장", 8.5),
+          new window.SpeechRecognitionPhrase("엽폭", 8.5),
+          new window.SpeechRecognitionPhrase("과중", 8.5),
+          new window.SpeechRecognitionPhrase("과피두께", 9.0),
+          new window.SpeechRecognitionPhrase("과피중", 8.5),
+          new window.SpeechRecognitionPhrase("당도", 8.5),
+          new window.SpeechRecognitionPhrase("산함량", 8.5),
+          new window.SpeechRecognitionPhrase("당산도", 8.5),
+          new window.SpeechRecognitionPhrase("착색", 8.0),
+          new window.SpeechRecognitionPhrase("비파괴", 8.5),
+          new window.SpeechRecognitionPhrase("비대조사", 8.0),
+          new window.SpeechRecognitionPhrase("품질조사", 8.0),
+          new window.SpeechRecognitionPhrase("수정", 7.0),
+          new window.SpeechRecognitionPhrase("비고", 7.0),
+        ];
+      } catch(_) {}
+    }
 
     rec.onresult = (e) => {
       for (let i = e.resultIndex; i < e.results.length; i++) {
-        if (e.results[i].isFinal) handleVoiceResult(e.results[i][0].transcript);
+        const result = e.results[i];
+        const transcript = result[0].transcript.trim();
+        if (result.isFinal) {
+          // safe path: 최종 결과 → 정규화 → 처리 → TTS
+          setInterimText("");
+          handleVoiceResult(transcript);
+        } else {
+          // fast path: 중간 결과 즉시 화면 표시 (TTS 없음)
+          setInterimText(transcript);
+        }
       }
     };
     rec.onend = () => {
       if (recognitionRef.current) {
-        try { rec.start(); } catch(e) {}
+        try { rec.start(); } catch(_) {}
       }
     };
     rec.onerror = (e) => {
       if (e.error !== "no-speech" && e.error !== "aborted") {
         addLog(`음성 오류: ${e.error}`, false);
+        setInterimText("");
       }
     };
 
@@ -732,6 +816,17 @@ function App() {
           <div style={{fontSize:11,color:"#475569",marginBottom:6,lineHeight:1.6}}>
             💡 음성 명령: "횡경 22.5" · "나무 3" · "과실 2" · "수정" → "횡경 22.1" · "비고 상태양호"
           </div>
+          {/* 실시간 인식 중간 결과 (fast path) */}
+          {interimText && (
+            <div style={{
+              background:"#0f172a",borderRadius:8,padding:"8px 12px",marginBottom:6,
+              border:"1px solid #2563eb",display:"flex",alignItems:"center",gap:8,
+              animation:"slideUp .1s",
+            }}>
+              <div style={{width:6,height:6,borderRadius:"50%",background:"#3b82f6",animation:"pulse 0.8s infinite",flexShrink:0}}/>
+              <span style={{fontSize:14,color:"#93c5fd",fontWeight:600}}>{interimText}</span>
+            </div>
+          )}
           <div style={{background:"#0f172a",borderRadius:8,padding:"8px 10px",maxHeight:180,overflowY:"auto",border:"1px solid #1e293b"}}>
             {logs.length===0 && <div style={{color:"#334155",fontSize:13}}>음성 입력 대기 중...</div>}
             {logs.slice(-15).map((l,i)=>(
